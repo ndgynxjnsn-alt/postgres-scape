@@ -1,0 +1,37 @@
+# Alloy for ONE Swarm node: a plain compose project on every node, started by ../site.yml.
+# Not a global Swarm service: Swarm services can't share the host PID namespace
+# (https://github.com/moby/moby/issues/25303), which eBPF needs.
+# .env (TENANT, SERVICE_ALLOWLIST, CENTRAL_ALLOY_IP) is written by Ansible.
+
+name: swarm-alloy
+
+services:
+  alloy:
+    image: grafana/alloy:v1.21.2
+    restart: unless-stopped
+    network_mode: host   # node network metrics describe the VM
+    pid: host            # eBPF sees every process of the node
+    privileged: true     # loads BPF programs
+    environment:
+      TENANT: ${TENANT}
+      SERVICE_ALLOWLIST: ${SERVICE_ALLOWLIST}
+    extra_hosts:
+      - "alloy.org:${CENTRAL_ALLOY_IP}"
+    command:
+      - run
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --storage.path=/var/lib/alloy/data
+      - --stability.level=public-preview   # beyla.ebpf
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      - ./ca.crt:/etc/alloy-certs/ca.crt:ro   # root CA of the central Alloy
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/host:ro,rslave                      # node exporter
+      - /run/udev:/run/udev:ro                 # node exporter: disk device properties
+      - /sys/kernel/debug:/sys/kernel/debug    # eBPF (tracefs/debugfs)
+      - /sys/kernel/security:/sys/kernel/security:ro
+      - alloy-data:/var/lib/alloy/data
+
+volumes:
+  alloy-data:

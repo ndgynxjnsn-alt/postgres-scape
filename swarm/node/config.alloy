@@ -1,0 +1,227 @@
+// Alloy on every Swarm node (node/docker-compose.yml, started by ../site.yml). Host network, host PID
+// namespace, privileged, Docker socket. Sends everything to the central Alloy (https://alloy.org).
+//   node metrics (unix exporter)                    -> OTLP, all of the node
+//   eBPF traces + RED metrics (beyla.ebpf)          -> OTLP, allowlisted services only
+//   eBPF CPU profiles (pyroscope.ebpf)              -> Pyroscope push, allowlisted services only
+//   container logs (Docker API)                     -> OTLP, allowlisted services only
+// Environment (node/.env, written by Ansible from group_vars/all.yml):
+//   SERVICE_ALLOWLIST  regex alternation of Swarm service names, e.g. "demo_web|demo_api"
+//   TENANT             X-Scope-OrgID (OTLP) / profile label "tenant"
+
+// ##### Containers of allowlisted Swarm services ###############################################
+// The Swarm service name (<stack>_<service>) is the container label com.docker.swarm.service.name.
+// Containers that aren't Swarm tasks (like this Alloy) have no such label and are dropped too.
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "allowlisted" {
+  targets = discovery.docker.containers.targets
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_swarm_service_name"]
+    regex         = sys.env("SERVICE_ALLOWLIST")   // relabel regexes are anchored: whole names only
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_swarm_service_name"]
+    target_label  = "service_name"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_stack_namespace"]
+    target_label  = "service_namespace"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    target_label = "host_name"
+    replacement  = constants.hostname
+  }
+}
+
+// ##### Node metrics ##########################################################################
+prometheus.exporter.unix "node" {
+  procfs_path = "/host/proc"
+  sysfs_path  = "/host/sys"
+  rootfs_path = "/host"
+}
+
+prometheus.scrape "node" {
+  targets         = prometheus.exporter.unix.node.targets
+  scrape_interval = "15s"
+  forward_to      = [otelcol.receiver.prometheus.default.receiver]
+}
+
+// ##### eBPF: traces + RED metrics (Beyla) ######################################################
+// Beyla can't select processes by container, so it instruments every process in a container and the
+// allowlist is applied to its output. It names a process after its container: for a Swarm task
+// "<service>.<slot>.<task id>" (e.g. demo_web.1.k3j...). The part before the first dot is the Swarm service.
+beyla.ebpf "services" {
+  discovery {
+    instrument {
+      containers_only = true
+      open_ports      = "1-65535"
+    }
+  }
+  metrics {
+    features = ["application", "application_service_graph"]
+  }
+  output {
+    traces = [otelcol.processor.filter.beyla.input]
+  }
+}
+
+// Traces: drop everything not of an allowlisted service, then name the service like the logs/profiles
+otelcol.processor.filter "beyla" {
+  error_mode = "ignore"
+  traces {
+    span = [string.format(`not IsMatch(resource.attributes["service.name"], "^(%s)\\.")`, sys.env("SERVICE_ALLOWLIST"))]
+  }
+  output {
+    traces = [otelcol.processor.transform.beyla.input]
+  }
+}
+
+otelcol.processor.transform "beyla" {
+  error_mode = "ignore"
+  trace_statements {
+    context = "resource"
+    statements = [
+      `set(attributes["container.name"], attributes["service.name"])`,
+      `replace_pattern(attributes["service.name"], "^([^.]+)\\..*$", "$1")`,
+      `set(attributes["host.name"], "` + constants.hostname + `")`,
+    ]
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+prometheus.scrape "beyla" {
+  targets         = beyla.ebpf.services.targets
+  scrape_interval = "15s"
+  forward_to      = [prometheus.relabel.beyla.receiver]
+}
+
+// Metrics: keep allowlisted tasks (Beyla's own and unattributed series have no such container_name);
+// job (-> service.name in OTLP) and service_name become the Swarm service, instance the task's container
+prometheus.relabel "beyla" {
+  forward_to = [otelcol.receiver.prometheus.default.receiver]
+  rule {
+    source_labels = ["container_name"]
+    regex         = "(" + sys.env("SERVICE_ALLOWLIST") + ")\\..+"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["container_name"]
+    regex         = "([^.]+)\\..+"
+    target_label  = "service_name"
+  }
+  rule {
+    source_labels = ["service_name"]
+    target_label  = "job"
+  }
+  rule {
+    source_labels = ["container_name"]
+    target_label  = "instance"
+  }
+}
+
+otelcol.receiver.prometheus "default" {
+  output {
+    metrics = [otelcol.processor.batch.default.input]
+  }
+}
+
+// ##### Container logs ########################################################################
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.allowlisted.output
+  forward_to = [otelcol.receiver.loki.default.receiver]
+}
+
+otelcol.receiver.loki "default" {
+  output {
+    logs = [otelcol.processor.transform.logs.input]
+  }
+}
+
+// Loki labels arrive as log attributes; service and host belong to the resource (-> Loki stream labels)
+otelcol.processor.transform "logs" {
+  error_mode = "ignore"
+  log_statements {
+    context = "log"
+    statements = [
+      `set(attributes["service.name"], attributes["service_name"])`,
+      `set(attributes["service.namespace"], attributes["service_namespace"])`,
+      `set(attributes["host.name"], attributes["host_name"])`,
+      `delete_matching_keys(attributes, "^(service_name|service_namespace|host_name|loki\\.attribute\\.labels)$")`,
+    ]
+  }
+  output {
+    logs = [otelcol.processor.groupbyattrs.logs.input]
+  }
+}
+
+// One resource per service/host (moves the keys from the records to the resource)
+otelcol.processor.groupbyattrs "logs" {
+  keys = ["service.name", "service.namespace", "host.name"]
+  output {
+    logs = [otelcol.processor.batch.default.input]
+  }
+}
+
+// ##### To the central Alloy ##################################################################
+otelcol.processor.batch "default" {
+  output {
+    metrics = [otelcol.exporter.otlphttp.central.input]
+    logs    = [otelcol.exporter.otlphttp.central.input]
+    traces  = [otelcol.exporter.otlphttp.central.input]
+  }
+}
+
+otelcol.exporter.otlphttp "central" {
+  client {
+    endpoint = "https://alloy.org"
+    headers  = { "X-Scope-OrgID" = sys.env("TENANT") }
+    tls {
+      ca_file = "/etc/alloy-certs/ca.crt"
+    }
+  }
+}
+
+// ##### eBPF: CPU profiles #####################################################################
+// pyroscope.ebpf profiles exactly the processes of the targets' containers (__container_id__)
+discovery.relabel "profiles" {
+  targets = discovery.relabel.allowlisted.output
+  rule {
+    source_labels = ["__meta_docker_container_id"]
+    target_label  = "__container_id__"
+  }
+}
+
+// Only native, Go and Java unwinding; on Ubuntu 26.04's kernel the verifier rejects the Python one,
+// which would stop the component
+pyroscope.ebpf "services" {
+  targets        = discovery.relabel.profiles.output
+  forward_to     = [pyroscope.write.central.receiver]
+  python_enabled = false
+  perl_enabled   = false
+  php_enabled    = false
+  ruby_enabled   = false
+  dotnet_enabled = false
+  v8_enabled     = false
+}
+
+// The central Alloy routes profiles by the label "tenant" (pyroscope.receive_http drops request headers)
+pyroscope.write "central" {
+  endpoint {
+    url = "https://alloy.org"
+    tls_config {
+      ca_file = "/etc/alloy-certs/ca.crt"
+    }
+  }
+  external_labels = { "tenant" = sys.env("TENANT") }
+}

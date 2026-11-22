@@ -1,0 +1,33 @@
+# -*- mode: ruby -*-
+# 3 Ubuntu VMs for Docker Swarm: swarm1 = manager, swarm2/3 = workers.
+#   vagrant up && ansible-playbook -i inventory.yml site.yml
+# Private network fish-swarm (192.168.61.0/24, isolated) between the nodes and this machine (192.168.61.1),
+# where the central Alloy listens (../docker-compose.yaml, CENTRAL_BIND_IP). Internet access (Docker, images)
+# goes through vagrant-libvirt's NAT management network.
+NODES = {
+  "swarm1" => "192.168.61.11",
+  "swarm2" => "192.168.61.12",
+  "swarm3" => "192.168.61.13",
+}
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "cloud-image/ubuntu-26.04"
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  config.vm.provider :libvirt do |lv|
+    lv.memory = 2048
+    lv.cpus = 2
+    lv.cpu_mode = "host-passthrough"   # eBPF: the guest kernel sees the host CPU's features
+    lv.default_prefix = "fish_"        # libvirt domains fish_swarm1 ...
+    lv.machine_virtual_size = 20
+  end
+
+  NODES.each do |name, ip|
+    config.vm.define name do |node|
+      node.vm.hostname = name
+      node.vm.network :private_network, ip: ip,
+        libvirt__network_name: "fish-swarm", libvirt__forward_mode: "none", libvirt__dhcp_enabled: false,
+        libvirt__host_ip: "192.168.61.1"
+    end
+  end
+end

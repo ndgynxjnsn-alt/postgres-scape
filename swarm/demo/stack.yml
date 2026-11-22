@@ -1,0 +1,41 @@
+# Demo stack to see the allowlist work:  docker stack deploy -c stack.yml demo
+#   demo_web     allowlisted (group_vars/all.yml): logs, traces, RED metrics (nginx)
+#   demo_worker  allowlisted: logs, CPU profiles (busy hashing; nginx is too idle to show up in profiles)
+#   demo_hidden  nginx like demo_web, NOT allowlisted: nothing of it leaves the node
+#   demo_load    calls web + hidden and hashes like demo_worker, NOT allowlisted: nothing leaves the node
+# The services need nothing for it: the node's Alloy recognizes them by their containers (Swarm task names).
+
+services:
+  web:
+    image: nginx:1.29-alpine
+    deploy: { replicas: 3 }
+
+  hidden:
+    image: nginx:1.29-alpine
+    deploy: { replicas: 3 }
+
+  worker:
+    image: curlimages/curl:8.17.0
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while :; do
+          echo "batch $$(date +%T): $$(head -c 100000000 /dev/zero | sha256sum | cut -c1-12)"
+          sleep 1
+        done
+    deploy: { replicas: 3 }
+
+  load:
+    image: curlimages/curl:8.17.0
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while :; do
+          curl -s -o /dev/null http://web/
+          curl -s -o /dev/null http://web/missing   # 404
+          curl -s -o /dev/null http://hidden/
+          head -c 100000000 /dev/zero | sha256sum > /dev/null
+          echo "load round $$(date +%T)"
+          sleep 0.5
+        done
+    deploy: { replicas: 1 }

@@ -1,0 +1,93 @@
+# Docker Swarm on the VMs of ./Vagrantfile, with one Alloy per node and a demo stack.
+#   vagrant up && ansible-playbook -i inventory.yml site.yml
+# The central Alloy must listen on 192.168.61.1 (../.env: CENTRAL_BIND_IP=192.168.61.1, docker compose up -d).
+# Idempotent: re-run after changing group_vars/all.yml (e.g. the allowlist).
+
+- name: Settings
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Allowlist entries are plain Swarm service names (they become a regular expression)
+      ansible.builtin.assert:
+        that:
+          - swarm_service_allowlist | length > 0
+          - swarm_service_allowlist | reject('match', '^[A-Za-z0-9_-]+$') | list | length == 0
+        fail_msg: "swarm_service_allowlist: letters, digits, _ and - only"
+
+- name: Docker on every node
+  hosts: swarm
+  become: true
+  tasks:
+    - name: Docker, the compose plugin and the Python library of the community.docker modules
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2, python3-docker]
+        update_cache: true
+        cache_valid_time: 3600
+
+- name: Swarm manager
+  hosts: managers
+  become: true
+  tasks:
+    - name: Initialize the Swarm
+      community.docker.docker_swarm:
+        state: present
+        advertise_addr: "{{ ansible_host }}"
+      register: swarm
+
+- name: Swarm workers
+  hosts: workers
+  become: true
+  tasks:
+    - name: Join the Swarm
+      community.docker.docker_swarm:
+        state: join
+        advertise_addr: "{{ ansible_host }}"
+        join_token: "{{ hostvars[groups.managers[0]].swarm.swarm_facts.JoinTokens.Worker }}"
+        remote_addrs: ["{{ hostvars[groups.managers[0]].ansible_host }}:2377"]
+
+# The same single-service compose project on every node (not a global service: no host PID namespace there)
+- name: Alloy on every node
+  hosts: swarm
+  become: true
+  vars:
+    project_dir: /opt/swarm-alloy
+  tasks:
+    - name: Project directory
+      ansible.builtin.file: { path: "{{ project_dir }}", state: directory, mode: "0755" }
+
+    - name: Compose file, Alloy configuration, root CA of the central Alloy
+      ansible.builtin.copy: { src: "{{ item.src }}", dest: "{{ project_dir }}/{{ item.dest }}", mode: "0644" }
+      loop:
+        - { src: node/docker-compose.yml, dest: docker-compose.yml }
+        - { src: node/config.alloy, dest: config.alloy }
+        - { src: "{{ central_alloy_ca }}", dest: ca.crt }
+      register: files
+
+    - name: Settings (.env)
+      ansible.builtin.template: { src: node/env.j2, dest: "{{ project_dir }}/.env", mode: "0644" }
+      register: env
+
+    - name: Start Alloy (restarted when a file changed)
+      community.docker.docker_compose_v2:
+        project_src: "{{ project_dir }}"
+        state: present
+        recreate: "{{ 'always' if (files.changed or env.changed) else 'auto' }}"
+
+- name: Demo stack
+  hosts: managers
+  become: true
+  tasks:
+    - name: Stack file
+      ansible.builtin.copy: { src: demo/stack.yml, dest: /opt/demo-stack.yml, mode: "0644" }
+
+    - name: Deploy the stack
+      ansible.builtin.command: docker stack deploy --detach=true -c /opt/demo-stack.yml demo
+      register: deploy
+      changed_when: "'Creating' in deploy.stdout"
+
+    - name: Where to look
+      ansible.builtin.debug:
+        msg:
+          - "Grafana (tenant {{ tenant }}): http://localhost:3001"
+          - "Allowlisted: {{ swarm_service_allowlist | join(', ') }}. demo_hidden and demo_load must not appear."

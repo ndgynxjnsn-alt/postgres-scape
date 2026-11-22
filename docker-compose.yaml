@@ -10,7 +10,7 @@
 #
 # PostgreSQL and the sidecar use the host network, like a native install on the Ubuntu server:
 # Postgres listens on localhost:5432, the sidecar reaches it on localhost.
-# alloy.org is pinned to 127.0.0.1 (extra_hosts), where Traefik publishes the central Alloy on :443. The host's
+# alloy.org is pinned to CENTRAL_BIND_IP (.env, extra_hosts), where Traefik publishes the central Alloy on :443. The host's
 # /etc/hosts maps it to the lab VM; containers get their own hosts file, so that doesn't apply here.
 
 name: postgres-scrape
@@ -20,7 +20,7 @@ include:
 
 x-central-alloy-host: &central-alloy-host
   extra_hosts:
-    - "alloy.org:127.0.0.1"
+    - "alloy.org:${CENTRAL_BIND_IP:-127.0.0.1}"
 
 services:
   postgresdata:

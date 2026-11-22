@@ -8,6 +8,7 @@
 #
 #   Grafana          http://localhost:3001  (anonymous admin)
 #   Alloy            https://alloy.org      OTLP/HTTP (/v1/*), Pyroscope pushes (/ingest), UI (/)
+#                    on CENTRAL_BIND_IP:443 (default 127.0.0.1)
 #
 # Included by ../docker-compose.yaml; it also runs on its own: docker compose up -d
 
@@ -23,7 +24,7 @@ services:
       - ./traefik:/etc/traefik/dynamic:ro
       - ./certs:/etc/traefik/certs:ro
     ports:
-      - "127.0.0.1:443:443"
+      - "${CENTRAL_BIND_IP:-127.0.0.1}:443:443"   # ../.env; 192.168.61.1 for the Swarm VMs (../swarm)
     depends_on: [alloy]
 
   alloy:

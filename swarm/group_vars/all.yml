@@ -1,0 +1,13 @@
+# Swarm services whose logs, traces, metrics and profiles are sent (full names: <stack>_<service>).
+# Everything else of the services stays on the node. Node metrics are always sent.
+# Letters, digits, "_" and "-" only (the names become a regular expression).
+swarm_service_allowlist:
+  - demo_web
+  - demo_worker
+
+# Tenant of all data (X-Scope-OrgID for OTLP, label "tenant" for profiles)
+tenant: fish
+
+# The central Alloy (../graf_zahl): https://alloy.org on this machine's address in the Swarm network
+central_alloy_ip: 192.168.61.1
+central_alloy_ca: "{{ playbook_dir }}/../graf_zahl/certs/ca.crt"

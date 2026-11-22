@@ -1,0 +1,17 @@
+# The Swarm VMs of ./Vagrantfile (login: Vagrant's generated SSH keys). Settings: group_vars/all.yml
+all:
+  children:
+    swarm:
+      children:
+        managers:
+          hosts:
+            swarm1: { ansible_host: 192.168.61.11 }
+        workers:
+          hosts:
+            swarm2: { ansible_host: 192.168.61.12 }
+            swarm3: { ansible_host: 192.168.61.13 }
+      vars:
+        ansible_user: vagrant
+        ansible_ssh_private_key_file: >-
+          {{ inventory_dir }}/.vagrant/machines/{{ inventory_hostname }}/libvirt/private_key
+        ansible_ssh_common_args: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
